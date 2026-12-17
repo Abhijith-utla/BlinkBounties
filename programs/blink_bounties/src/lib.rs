@@ -94,6 +94,10 @@ pub mod blink_bounties {
         system_program::transfer(cpi_ctx, total_cost)?;
 
         raffle.sold_tickets = new_sold_tickets;
+        if new_sold_tickets == raffle.max_tickets {
+            // Sold out: no more sales; the raffle now waits for the winner draw.
+            raffle.status = RaffleStatus::Drawing;
+        }
 
         let buyer_position = &mut ctx.accounts.buyer_position;
         if buyer_position.buyer == Pubkey::default() {
@@ -161,6 +165,8 @@ pub mod blink_bounties {
     pub fn claim_proceeds(ctx: Context<ClaimProceeds>) -> Result<()> {
         let raffle = &mut ctx.accounts.raffle;
         require_keys_eq!(raffle.seller, ctx.accounts.seller.key(), RaffleError::Unauthorized);
+        // Ticket money stays locked in the raffle until a winner has been drawn.
+        require!(raffle.status == RaffleStatus::Drawn, RaffleError::ProceedsLocked);
 
         let rent_floor = Rent::get()?.minimum_balance(Raffle::INIT_SPACE);
         let raffle_info = raffle.to_account_info();
@@ -323,8 +329,12 @@ impl BuyerPosition {
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub enum RaffleStatus {
+    /// Accepting ticket purchases.
     Open,
-    Closed,
+    /// Sold out; waiting for on-chain randomness to pick the winner.
+    Drawing,
+    /// Winner picked; prize and proceeds can be settled.
+    Drawn,
 }
 
 #[error_code]
@@ -355,4 +365,6 @@ pub enum RaffleError {
     WrongPrizeMint,
     #[msg("Cannot cancel after tickets have been sold")]
     TicketsAlreadySold,
+    #[msg("Proceeds are locked until the winner is drawn")]
+    ProceedsLocked,
 }

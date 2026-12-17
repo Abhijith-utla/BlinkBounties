@@ -200,4 +200,54 @@ describe("blink_bounties: prize escrow", () => {
     );
     expect(Number((await getAccount(connection, vault)).amount)).to.equal(1);
   });
+
+  describe("proceeds lock", () => {
+    async function buy(buyer: Keypair, raffle: PublicKey, qty: number) {
+      return program.methods
+        .buyTickets(qty)
+        .accounts({ buyer: buyer.publicKey, raffle })
+        .signers([buyer])
+        .rpc();
+    }
+
+    function claim(seller: Keypair, raffle: PublicKey) {
+      return program.methods
+        .claimProceeds()
+        .accounts({ seller: seller.publicKey, raffle })
+        .signers([seller])
+        .rpc();
+    }
+
+    it("keeps ticket money in the raffle while it is open", async () => {
+      const seller = await fundedKeypair();
+      const buyer = await fundedKeypair();
+      const { mint, ata } = await mintPrize(seller);
+      const { raffle } = await createRaffle(seller, mint, ata);
+
+      await buy(buyer, raffle, 3);
+      const before = await connection.getBalance(raffle);
+
+      await expectError(claim(seller, raffle), "ProceedsLocked");
+      expect(await connection.getBalance(raffle)).to.equal(before);
+    });
+
+    it("moves to Drawing on sell-out, blocks further buys, and still locks proceeds", async () => {
+      const seller = await fundedKeypair();
+      const buyer = await fundedKeypair(10);
+      const { mint, ata } = await mintPrize(seller);
+      const { raffle } = await createRaffle(seller, mint, ata); // max 10 tickets
+
+      await buy(buyer, raffle, 3);
+      await buy(buyer, raffle, 3);
+      await buy(buyer, raffle, 3);
+      await buy(buyer, raffle, 1);
+
+      const state = await program.account.raffle.fetch(raffle);
+      expect(state.soldTickets).to.equal(10);
+      expect(state.status).to.deep.equal({ drawing: {} });
+
+      await expectError(buy(buyer, raffle, 1), "RaffleClosed");
+      await expectError(claim(seller, raffle), "ProceedsLocked");
+    });
+  });
 });
