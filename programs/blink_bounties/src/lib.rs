@@ -1,7 +1,11 @@
 use anchor_lang::prelude::*;
 use anchor_lang::system_program::{self, Transfer};
+use anchor_spl::associated_token::AssociatedToken;
+use anchor_spl::token_interface::{
+    self, CloseAccount, Mint, TokenAccount, TokenInterface, TransferChecked,
+};
 
-declare_id!("3MAR3HqMntaDfPE1Vmf1XGBeCEv2dykXUCjwsMB8gF1S");
+declare_id!("E7brtrXuqX5NXtxDNnz5DKdia3vStVWhkks7XdDh4FjM");
 
 const MAX_TITLE_LEN: usize = 80;
 const MAX_DESCRIPTION_LEN: usize = 280;
@@ -41,8 +45,25 @@ pub mod blink_bounties {
         raffle.title = title;
         raffle.description = description;
         raffle.image_url = image_url;
+        raffle.prize_mint = ctx.accounts.prize_mint.key();
         raffle.status = RaffleStatus::Open;
         raffle.bump = ctx.bumps.raffle;
+
+        // Lock the prize NFT in a vault owned by the raffle PDA. From here on
+        // only the program can move it.
+        token_interface::transfer_checked(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.seller_prize_account.to_account_info(),
+                    mint: ctx.accounts.prize_mint.to_account_info(),
+                    to: ctx.accounts.prize_vault.to_account_info(),
+                    authority: ctx.accounts.seller.to_account_info(),
+                },
+            ),
+            1,
+            0,
+        )?;
 
         Ok(())
     }
@@ -95,11 +116,45 @@ pub mod blink_bounties {
         Ok(())
     }
 
-    pub fn close_raffle(ctx: Context<CloseRaffle>) -> Result<()> {
-        let raffle = &mut ctx.accounts.raffle;
-        require_keys_eq!(raffle.seller, ctx.accounts.seller.key(), RaffleError::Unauthorized);
+    /// Seller withdraws a raffle nobody has bought into yet: the NFT goes back
+    /// to the seller and the vault + raffle accounts are closed (rent refunded).
+    /// Once any ticket is sold the seller can no longer pull the prize.
+    pub fn cancel_raffle(ctx: Context<CancelRaffle>) -> Result<()> {
+        let raffle = &ctx.accounts.raffle;
         require!(raffle.status == RaffleStatus::Open, RaffleError::RaffleClosed);
-        raffle.status = RaffleStatus::Closed;
+        require!(raffle.sold_tickets == 0, RaffleError::TicketsAlreadySold);
+
+        let seller_key = raffle.seller;
+        let raffle_id_bytes = raffle.raffle_id.to_le_bytes();
+        let bump = [raffle.bump];
+        let signer_seeds: &[&[&[u8]]] =
+            &[&[b"raffle", seller_key.as_ref(), &raffle_id_bytes, &bump]];
+
+        token_interface::transfer_checked(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.prize_vault.to_account_info(),
+                    mint: ctx.accounts.prize_mint.to_account_info(),
+                    to: ctx.accounts.seller_prize_account.to_account_info(),
+                    authority: ctx.accounts.raffle.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            1,
+            0,
+        )?;
+
+        token_interface::close_account(CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            CloseAccount {
+                account: ctx.accounts.prize_vault.to_account_info(),
+                destination: ctx.accounts.seller.to_account_info(),
+                authority: ctx.accounts.raffle.to_account_info(),
+            },
+            signer_seeds,
+        ))?;
+
         Ok(())
     }
 
@@ -143,6 +198,28 @@ pub struct CreateRaffle<'info> {
         bump
     )]
     pub raffle: Account<'info, Raffle>,
+    #[account(
+        mint::token_program = token_program,
+        constraint = prize_mint.decimals == 0 && prize_mint.supply == 1 @ RaffleError::NotAnNft
+    )]
+    pub prize_mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        mut,
+        token::mint = prize_mint,
+        token::authority = seller,
+        token::token_program = token_program,
+    )]
+    pub seller_prize_account: InterfaceAccount<'info, TokenAccount>,
+    #[account(
+        init,
+        payer = seller,
+        associated_token::mint = prize_mint,
+        associated_token::authority = raffle,
+        associated_token::token_program = token_program,
+    )]
+    pub prize_vault: InterfaceAccount<'info, TokenAccount>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
 }
 
@@ -164,11 +241,33 @@ pub struct BuyTickets<'info> {
 }
 
 #[derive(Accounts)]
-pub struct CloseRaffle<'info> {
+pub struct CancelRaffle<'info> {
     #[account(mut)]
     pub seller: Signer<'info>,
-    #[account(mut)]
+    #[account(
+        mut,
+        close = seller,
+        has_one = seller @ RaffleError::Unauthorized,
+        has_one = prize_mint @ RaffleError::WrongPrizeMint,
+    )]
     pub raffle: Account<'info, Raffle>,
+    #[account(mint::token_program = token_program)]
+    pub prize_mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        mut,
+        associated_token::mint = prize_mint,
+        associated_token::authority = raffle,
+        associated_token::token_program = token_program,
+    )]
+    pub prize_vault: InterfaceAccount<'info, TokenAccount>,
+    #[account(
+        mut,
+        token::mint = prize_mint,
+        token::authority = seller,
+        token::token_program = token_program,
+    )]
+    pub seller_prize_account: InterfaceAccount<'info, TokenAccount>,
+    pub token_program: Interface<'info, TokenInterface>,
 }
 
 #[derive(Accounts)]
@@ -189,6 +288,7 @@ pub struct Raffle {
     pub title: String,
     pub description: String,
     pub image_url: String,
+    pub prize_mint: Pubkey,
     pub status: RaffleStatus,
     pub bump: u8,
 }
@@ -203,6 +303,7 @@ impl Raffle {
         (4 + MAX_TITLE_LEN) + // title
         (4 + MAX_DESCRIPTION_LEN) + // description
         (4 + MAX_IMAGE_URL_LEN) + // image_url
+        32 + // prize_mint
         1 + // status
         1; // bump
 }
@@ -248,4 +349,10 @@ pub enum RaffleError {
     NothingToClaim,
     #[msg("Math overflow")]
     MathOverflow,
+    #[msg("Prize must be an NFT (0 decimals, supply of 1)")]
+    NotAnNft,
+    #[msg("Prize mint does not match this raffle")]
+    WrongPrizeMint,
+    #[msg("Cannot cancel after tickets have been sold")]
+    TicketsAlreadySold,
 }

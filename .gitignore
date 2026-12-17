@@ -4,3 +4,4 @@ target/
 test-ledger/
 .env
 tsconfig.tsbuildinfo
+.anchor/

@@ -23,13 +23,19 @@
     "zod": "^4.1.11"
   },
   "devDependencies": {
+    "@solana/spl-token": "^0.4.9",
     "@tailwindcss/postcss": "^4",
+    "@types/chai": "^4.3.20",
+    "@types/mocha": "^10.0.9",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "chai": "^4.5.0",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
+    "mocha": "^10.7.3",
     "tailwindcss": "^4",
+    "ts-mocha": "^10.0.0",
     "typescript": "^5"
   }
 }
