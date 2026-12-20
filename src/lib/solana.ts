@@ -43,7 +43,7 @@ function resolveAppUrl(): string {
   const raw = env.NEXT_PUBLIC_APP_URL;
   // VERCEL_ENV === "production" only on Vercel production deployments, so local `next build` still works.
   if (process.env.VERCEL_ENV === "production") {
-    if (!raw || /your-|example\.com|localhost|127\.0\.0\.1/i.test(raw) || !raw.startsWith("https://")) {
+    if (!raw || /YOUR-VERCEL-DOMAIN|example\.com|localhost|127\.0\.0\.1/i.test(raw) || !raw.startsWith("https://")) {
       throw new Error(
         `NEXT_PUBLIC_APP_URL must be set to the real public https URL in production (got ${raw ?? "nothing"}). ` +
           "Blink/action URLs would be broken otherwise. Set it in the Vercel project env vars.",
