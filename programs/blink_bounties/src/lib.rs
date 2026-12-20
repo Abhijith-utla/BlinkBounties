@@ -16,6 +16,14 @@ const MAX_IMAGE_URL_LEN: usize = 300;
 /// Longest a raffle may run, so a prize can never be locked indefinitely.
 const MAX_RAFFLE_DURATION_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// Switchboard On-Demand program that owns randomness accounts. This is the
+/// devnet deployment; mainnet uses SBondMDrcV3K4kxZR1HNVT7osZxAHVHgYXL5Ze1oMUv.
+pub const SWITCHBOARD_ON_DEMAND_PROGRAM_ID: Pubkey =
+    pubkey!("Aio4gaXjXzJNVLtzwtNVmSqGKpANtXhybbkhtAC94ji2");
+/// If a committed draw hasn't been revealed after this many slots (~1 hour),
+/// anyone may commit a new randomness account so the raffle can't get stuck.
+pub const DRAW_TIMEOUT_SLOTS: u64 = 9_000;
+
 #[program]
 pub mod blink_bounties {
     use super::*;
@@ -197,27 +205,74 @@ pub mod blink_bounties {
         Ok(())
     }
 
-    /// Issue #2. Permissionless. Commits a Switchboard randomness account to a
-    /// sold-out raffle and records the commit slot. May be called again with a
-    /// fresh randomness account if the previous one was never revealed within
-    /// the timeout, so a raffle can't get stuck in `Drawing`.
+    /// Permissionless. Commits a Switchboard randomness account to a sold-out
+    /// raffle. The commit must come from the previous slot (in practice: the
+    /// Switchboard commit instruction sits in the same transaction), so nobody
+    /// can have fetched the reveal off-chain and chosen to draw only when they
+    /// like the result.
+    ///
+    /// If the previous commit was never revealed within `DRAW_TIMEOUT_SLOTS`,
+    /// anyone may call this again with a fresh account so the raffle can't get
+    /// stuck in `Drawing`.
     pub fn request_draw(ctx: Context<RequestDraw>) -> Result<()> {
+        let raffle = &mut ctx.accounts.raffle;
+        require!(raffle.status == RaffleStatus::Drawing, RaffleError::RaffleNotDrawing);
+
+        let clock = Clock::get()?;
+        if raffle.randomness_account != Pubkey::default() {
+            require!(
+                clock.slot >= raffle.draw_commit_slot.saturating_add(DRAW_TIMEOUT_SLOTS),
+                RaffleError::DrawNotStale
+            );
+        }
+
+        let randomness = read_randomness(&ctx.accounts.randomness_account)?;
         require!(
-            ctx.accounts.raffle.status == RaffleStatus::Drawing,
-            RaffleError::RaffleNotDrawing
+            randomness.seed_slot == clock.slot.saturating_sub(1)
+                && randomness.reveal_slot < randomness.seed_slot,
+            RaffleError::RandomnessAlreadyRevealed
         );
-        err!(RaffleError::NotImplemented)
+
+        raffle.randomness_account = ctx.accounts.randomness_account.key();
+        raffle.draw_commit_slot = randomness.seed_slot;
+
+        emit!(DrawRequested {
+            raffle: raffle.key(),
+            randomness_account: raffle.randomness_account,
+            seed_slot: randomness.seed_slot,
+        });
+        Ok(())
     }
 
-    /// Issue #2. Permissionless. Reads the revealed randomness from the
-    /// committed account, stores `winning_ticket = value % sold_tickets`, and
-    /// moves the raffle to `Drawn`.
+    /// Permissionless. Reads the revealed value from the committed randomness
+    /// account, stores `winning_ticket = value % sold_tickets`, and moves the
+    /// raffle to `Drawn`. The owner of the winning ticket is the `TicketRange`
+    /// with `start <= winning_ticket < end`; `settle_raffle` pays them.
     pub fn reveal_winner(ctx: Context<RevealWinner>) -> Result<()> {
+        let raffle = &mut ctx.accounts.raffle;
+        require!(raffle.status == RaffleStatus::Drawing, RaffleError::RaffleNotDrawing);
+        // `address` constraint already pins the account to the committed one.
+        let randomness = read_randomness(&ctx.accounts.randomness_account)?;
+        // The account's authority could re-commit it after `request_draw`;
+        // only the value for the seed slot we committed to counts.
         require!(
-            ctx.accounts.raffle.status == RaffleStatus::Drawing,
-            RaffleError::RaffleNotDrawing
+            randomness.seed_slot == raffle.draw_commit_slot,
+            RaffleError::WrongRandomnessAccount
         );
-        err!(RaffleError::NotImplemented)
+        require!(
+            randomness.reveal_slot > randomness.seed_slot,
+            RaffleError::RandomnessNotRevealed
+        );
+
+        // Modulo bias of a u64 reduced by at most u32::MAX tickets is below
+        // 2^-32 and can be ignored.
+        let value = u64::from_le_bytes(randomness.value[..8].try_into().unwrap());
+        let winning_ticket = (value % raffle.sold_tickets as u64) as u32;
+        raffle.winning_ticket = Some(winning_ticket);
+        raffle.status = RaffleStatus::Drawn;
+
+        emit!(WinnerDrawn { raffle: raffle.key(), winning_ticket });
+        Ok(())
     }
 
     /// Issue #3. Permissionless. Given the `TicketRange` containing the winning
@@ -274,6 +329,54 @@ pub mod blink_bounties {
         );
         Ok(())
     }
+}
+
+/// The fields we use from a Switchboard On-Demand `RandomnessAccountData`.
+struct Randomness {
+    seed_slot: u64,
+    reveal_slot: u64,
+    value: [u8; 32],
+}
+
+/// Layout of `RandomnessAccountData` (switchboard-on-demand 0.13, `repr(C)`),
+/// after the 8-byte discriminator: authority 0..32, queue 32..64,
+/// seed_slothash 64..96, seed_slot 96..104, oracle 104..136,
+/// reveal_slot 136..144, value 144..176, padding to 400. Parsed by hand to
+/// avoid pulling a second Solana SDK into the program.
+const RANDOMNESS_DISCRIMINATOR: [u8; 8] = [10, 66, 229, 135, 220, 239, 217, 114];
+const RANDOMNESS_ACCOUNT_LEN: usize = 8 + 400;
+
+fn read_randomness(account: &AccountInfo) -> Result<Randomness> {
+    require_keys_eq!(
+        *account.owner,
+        SWITCHBOARD_ON_DEMAND_PROGRAM_ID,
+        RaffleError::WrongRandomnessAccount
+    );
+    let data = account.try_borrow_data()?;
+    require!(
+        data.len() >= RANDOMNESS_ACCOUNT_LEN && data[..8] == RANDOMNESS_DISCRIMINATOR,
+        RaffleError::WrongRandomnessAccount
+    );
+    let body = &data[8..];
+    let u64_at = |o: usize| u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
+    Ok(Randomness {
+        seed_slot: u64_at(96),
+        reveal_slot: u64_at(136),
+        value: body[144..176].try_into().unwrap(),
+    })
+}
+
+#[event]
+pub struct DrawRequested {
+    pub raffle: Pubkey,
+    pub randomness_account: Pubkey,
+    pub seed_slot: u64,
+}
+
+#[event]
+pub struct WinnerDrawn {
+    pub raffle: Pubkey,
+    pub winning_ticket: u32,
 }
 
 #[derive(Accounts)]
@@ -376,8 +479,8 @@ pub struct RequestDraw<'info> {
     pub payer: Signer<'info>,
     #[account(mut)]
     pub raffle: Account<'info, Raffle>,
-    /// CHECK: Switchboard On-Demand randomness account; parsed and validated
-    /// in the handler (issue #2).
+    /// CHECK: Switchboard On-Demand randomness account; owner, discriminator
+    /// and commit slot are checked by `read_randomness` and the handler.
     pub randomness_account: UncheckedAccount<'info>,
 }
 
@@ -528,6 +631,7 @@ pub struct Raffle {
     /// Switchboard randomness account committed by `request_draw`
     /// (`Pubkey::default()` until then).
     pub randomness_account: Pubkey,
+    /// The randomness account's `seed_slot` at commit time.
     pub draw_commit_slot: u64,
     /// Set by `reveal_winner`.
     pub winning_ticket: Option<u32>,
@@ -630,7 +734,7 @@ pub enum RaffleError {
     WrongRandomnessAccount,
     #[msg("Randomness has not been revealed yet")]
     RandomnessNotRevealed,
-    #[msg("Randomness was already revealed before the commit")]
+    #[msg("Randomness must be committed in the previous slot and not yet revealed")]
     RandomnessAlreadyRevealed,
     #[msg("Previous draw request has not timed out yet")]
     DrawNotStale,
