@@ -387,32 +387,87 @@ pub mod blink_bounties {
         Ok(())
     }
 
-    /// Issue #4. Permissionless once `end_time` has passed on a raffle that
-    /// didn't sell out. Refunds everything one buyer spent, closes their
-    /// `BuyerPosition`, and moves the raffle to `Expired`.
+    /// Permissionless once `end_time` has passed on a raffle that didn't sell
+    /// out: pays one buyer back everything they spent, closes their
+    /// `BuyerPosition` (its rent goes to them too), and moves the raffle to
+    /// `Expired`. Anyone can call it, so a frontend or crank can refund buyers
+    /// who never come back.
     pub fn refund_tickets(ctx: Context<RefundTickets>) -> Result<()> {
-        let raffle = &ctx.accounts.raffle;
+        let raffle = &mut ctx.accounts.raffle;
         require!(
-            raffle.status == RaffleStatus::Expired
-                || (raffle.status == RaffleStatus::Open
-                    && Clock::get()?.unix_timestamp >= raffle.end_time),
+            has_expired(raffle, Clock::get()?.unix_timestamp),
             RaffleError::RaffleNotEnded
         );
-        err!(RaffleError::NotImplemented)
+        raffle.status = RaffleStatus::Expired;
+
+        let position = &ctx.accounts.buyer_position;
+        let (tickets, spent) = (position.tickets, position.spent);
+        raffle.refunded_tickets = raffle
+            .refunded_tickets
+            .checked_add(tickets)
+            .ok_or(RaffleError::MathOverflow)?;
+        move_lamports(
+            &raffle.to_account_info(),
+            &ctx.accounts.buyer.to_account_info(),
+            spent,
+        )?;
+
+        emit!(TicketsRefunded {
+            raffle: raffle.key(),
+            buyer: ctx.accounts.buyer.key(),
+            tickets,
+            amount: spent,
+        });
+        Ok(())
     }
 
-    /// Issue #4. The seller takes the NFT back once `end_time` has passed on a
-    /// raffle that didn't sell out, and the raffle moves to `Expired`.
+    /// The seller takes the NFT back once `end_time` has passed on a raffle
+    /// that didn't sell out (before or after buyers are refunded; the two are
+    /// independent), and the raffle moves to `Expired`. Recreates the seller's
+    /// token account if their wallet closed it in the meantime.
     pub fn reclaim_prize(ctx: Context<ReclaimPrize>) -> Result<()> {
         let raffle = &ctx.accounts.raffle;
         require!(
-            raffle.status == RaffleStatus::Expired
-                || (raffle.status == RaffleStatus::Open
-                    && Clock::get()?.unix_timestamp >= raffle.end_time),
+            has_expired(raffle, Clock::get()?.unix_timestamp),
             RaffleError::RaffleNotEnded
         );
         require!(!raffle.prize_returned, RaffleError::PrizeAlreadyReturned);
-        err!(RaffleError::NotImplemented)
+
+        let seller_key = raffle.seller;
+        let raffle_id_bytes = raffle.raffle_id.to_le_bytes();
+        let bump = [raffle.bump];
+        let signer_seeds: &[&[&[u8]]] =
+            &[&[b"raffle", seller_key.as_ref(), &raffle_id_bytes, &bump]];
+
+        token_interface::transfer_checked(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.prize_vault.to_account_info(),
+                    mint: ctx.accounts.prize_mint.to_account_info(),
+                    to: ctx.accounts.seller_prize_account.to_account_info(),
+                    authority: ctx.accounts.raffle.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            1,
+            0,
+        )?;
+        token_interface::close_account(CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            CloseAccount {
+                account: ctx.accounts.prize_vault.to_account_info(),
+                destination: ctx.accounts.seller.to_account_info(),
+                authority: ctx.accounts.raffle.to_account_info(),
+            },
+            signer_seeds,
+        ))?;
+
+        let raffle = &mut ctx.accounts.raffle;
+        raffle.prize_returned = true;
+        raffle.status = RaffleStatus::Expired;
+        emit!(PrizeReclaimed { raffle: raffle.key(), seller: seller_key });
+        Ok(())
     }
 
     /// Permissionless. Returns a `TicketRange`'s rent to its buyer once the
@@ -530,6 +585,14 @@ impl<'a> ByteReader<'a> {
     }
 }
 
+/// True once a raffle can no longer sell out: already `Expired`, or still
+/// `Open` past its `end_time`. (A sold-out raffle is `Drawing` or later and
+/// never expires.)
+fn has_expired(raffle: &Raffle, now: i64) -> bool {
+    raffle.status == RaffleStatus::Expired
+        || (raffle.status == RaffleStatus::Open && now >= raffle.end_time)
+}
+
 /// Moves lamports out of a program-owned account (the raffle).
 fn move_lamports(from: &AccountInfo, to: &AccountInfo, amount: u64) -> Result<()> {
     if amount == 0 {
@@ -544,6 +607,20 @@ fn move_lamports(from: &AccountInfo, to: &AccountInfo, amount: u64) -> Result<()
         .checked_add(amount)
         .ok_or(RaffleError::MathOverflow)?;
     Ok(())
+}
+
+#[event]
+pub struct TicketsRefunded {
+    pub raffle: Pubkey,
+    pub buyer: Pubkey,
+    pub tickets: u32,
+    pub amount: u64,
+}
+
+#[event]
+pub struct PrizeReclaimed {
+    pub raffle: Pubkey,
+    pub seller: Pubkey,
 }
 
 #[event]
@@ -776,14 +853,18 @@ pub struct ReclaimPrize<'info> {
         associated_token::token_program = token_program,
     )]
     pub prize_vault: InterfaceAccount<'info, TokenAccount>,
+    /// The seller's associated token account; recreated if it was closed.
     #[account(
-        mut,
-        token::mint = prize_mint,
-        token::authority = seller,
-        token::token_program = token_program,
+        init_if_needed,
+        payer = seller,
+        associated_token::mint = prize_mint,
+        associated_token::authority = seller,
+        associated_token::token_program = token_program,
     )]
     pub seller_prize_account: InterfaceAccount<'info, TokenAccount>,
     pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -941,6 +1022,4 @@ pub enum RaffleError {
     PrizeAlreadyReturned,
     #[msg("Could not parse the NFT metadata")]
     InvalidMetadata,
-    #[msg("Not implemented yet")]
-    NotImplemented,
 }
