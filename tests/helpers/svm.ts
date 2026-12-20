@@ -31,6 +31,9 @@ const idl = JSON.parse(fs.readFileSync(path.join(TARGET, "idl/blink_bounties.jso
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+export const TOKEN_METADATA_PROGRAM_ID = new PublicKey(
+  "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s",
+);
 export const SWITCHBOARD_DEVNET_PID = new PublicKey(
   "Aio4gaXjXzJNVLtzwtNVmSqGKpANtXhybbkhtAC94ji2",
 );
@@ -131,6 +134,126 @@ export class Svm {
       executable: false,
       space: BigInt(data.length),
     } as any);
+  }
+
+  metadataPda(mint: PublicKey): PublicKey {
+    return PublicKey.findProgramAddressSync(
+      [Buffer.from("metadata"), TOKEN_METADATA_PROGRAM_ID.toBuffer(), mint.toBuffer()],
+      TOKEN_METADATA_PROGRAM_ID,
+    )[0];
+  }
+
+  /**
+   * Writes a Metaplex Token Metadata account for `mint` with the given
+   * royalty. Strings are padded like Metaplex does (name 32, symbol 10,
+   * uri 200) so parsing has to honor the length prefixes.
+   */
+  setMetadata(
+    mint: PublicKey,
+    {
+      sellerFeeBasisPoints,
+      creators,
+    }: { sellerFeeBasisPoints: number; creators: { address: PublicKey; share: number }[] | null },
+  ) {
+    const str = (s: string, pad: number) => {
+      const body = Buffer.alloc(pad);
+      body.write(s);
+      const len = Buffer.alloc(4);
+      len.writeUInt32LE(pad);
+      return Buffer.concat([len, body]);
+    };
+    const fee = Buffer.alloc(2);
+    fee.writeUInt16LE(sellerFeeBasisPoints);
+    const parts = [
+      Buffer.from([4]), // Key::MetadataV1
+      Keypair.generate().publicKey.toBuffer(), // update authority
+      mint.toBuffer(),
+      str("Prize NFT", 32),
+      str("PRZ", 10),
+      str("https://example.com/nft.json", 200),
+      fee,
+    ];
+    if (creators) {
+      const count = Buffer.alloc(4);
+      count.writeUInt32LE(creators.length);
+      parts.push(Buffer.from([1]), count);
+      for (const c of creators) parts.push(c.address.toBuffer(), Buffer.from([1, c.share]));
+    } else {
+      parts.push(Buffer.from([0]));
+    }
+    parts.push(Buffer.from([0, 1, 0]), Buffer.alloc(200)); // trailing fields we don't read
+    const data = Buffer.concat(parts);
+    this.svm.setAccount({
+      address: this.metadataPda(mint).toBase58() as any,
+      programAddress: TOKEN_METADATA_PROGRAM_ID.toBase58() as any,
+      lamports: BigInt(LAMPORTS_PER_SOL) as any,
+      data: new Uint8Array(data),
+      executable: false,
+      space: BigInt(data.length),
+    } as any);
+  }
+
+  /** Runs request_draw + reveal_winner with a faked Switchboard value. */
+  async draw(caller: Keypair, raffle: PublicKey, value: bigint) {
+    const randomness = Keypair.generate().publicKey;
+    const seedSlot = this.slot - 1n;
+    this.setRandomness(randomness, { seedSlot });
+    const accounts = { payer: caller.publicKey, raffle, randomnessAccount: randomness };
+    this.send([await this.program.methods.requestDraw().accountsPartial(accounts).instruction()], [caller]);
+    this.warpSlots(3);
+    this.setRandomness(randomness, { seedSlot, revealSlot: this.slot - 1n, value });
+    this.send([await this.program.methods.revealWinner().accountsPartial(accounts).instruction()], [caller]);
+    return this.raffle(raffle).winningTicket as number;
+  }
+
+  /** Index of the TicketRange holding `ticket` (scans purchases in order). */
+  rangeIndexFor(raffle: PublicKey, ticket: number): number {
+    const count = this.raffle(raffle).purchaseCount as number;
+    for (let i = 0; i < count; i++) {
+      const r = this.program.coder.accounts.decode("ticketRange", this.data(this.ticketRangePda(raffle, i))!);
+      if (r.start <= ticket && ticket < r.end) return i;
+    }
+    throw new Error(`no range holds ticket ${ticket}`);
+  }
+
+  async settleIx(
+    payer: Keypair,
+    raffle: PublicKey,
+    {
+      rangeIndex,
+      winner,
+      creators = [],
+    }: { rangeIndex?: number; winner?: PublicKey; creators?: PublicKey[] } = {},
+  ) {
+    const state = this.raffle(raffle);
+    const index = rangeIndex ?? this.rangeIndexFor(raffle, state.winningTicket);
+    const range = this.ticketRangePda(raffle, index);
+    const rangeBuyer: PublicKey = this.data(range)
+      ? this.program.coder.accounts.decode("ticketRange", this.data(range)!).buyer
+      : payer.publicKey;
+    const winnerKey = winner ?? rangeBuyer;
+    const mint: PublicKey = state.prizeMint;
+    return this.program.methods
+      .settleRaffle()
+      .accountsPartial({
+        payer: payer.publicKey,
+        raffle,
+        seller: state.seller,
+        winningRange: range,
+        winner: winnerKey,
+        prizeMint: mint,
+        prizeVault: getAssociatedTokenAddressSync(mint, raffle, true),
+        winnerPrizeAccount: getAssociatedTokenAddressSync(mint, winnerKey, true),
+        prizeMetadata: this.metadataPda(mint),
+        tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .remainingAccounts(creators.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })))
+      .instruction();
+  }
+
+  tokenBalance(owner: PublicKey, mint: PublicKey): number {
+    const data = this.data(getAssociatedTokenAddressSync(mint, owner, true));
+    return data ? Number(data.readBigUInt64LE(64)) : 0;
   }
 
   // ---- transactions ----
