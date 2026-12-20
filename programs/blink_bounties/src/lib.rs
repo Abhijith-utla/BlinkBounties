@@ -275,19 +275,116 @@ pub mod blink_bounties {
         Ok(())
     }
 
-    /// Issue #3. Permissionless. Given the `TicketRange` containing the winning
-    /// ticket: sends the NFT to that range's buyer, pays creator royalties
-    /// (creator accounts passed as remaining accounts, in metadata order), sends
-    /// the rest of the proceeds to the seller, records `winner`, and moves the
-    /// raffle to `Settled`.
+    /// Permissionless once the raffle is `Drawn`. Given the `TicketRange`
+    /// holding the winning ticket: sends the NFT to that range's buyer, pays
+    /// creator royalties from the Metaplex metadata (creator accounts passed
+    /// as remaining accounts, in metadata order), sends the rest of the
+    /// proceeds to the seller, records `winner`, and moves the raffle to
+    /// `Settled`. The raffle account is kept so the result stays visible.
     pub fn settle_raffle<'info>(
         ctx: Context<'_, '_, 'info, 'info, SettleRaffle<'info>>,
     ) -> Result<()> {
+        let raffle = &ctx.accounts.raffle;
+        require!(raffle.status == RaffleStatus::Drawn, RaffleError::RaffleNotDrawn);
+        let winning_ticket = raffle.winning_ticket.ok_or(RaffleError::RaffleNotDrawn)?;
+        let range = &ctx.accounts.winning_range;
         require!(
-            ctx.accounts.raffle.status == RaffleStatus::Drawn,
-            RaffleError::RaffleNotDrawn
+            range.start <= winning_ticket && winning_ticket < range.end,
+            RaffleError::WrongTicketRange
         );
-        err!(RaffleError::NotImplemented)
+
+        let seller_key = raffle.seller;
+        let raffle_id_bytes = raffle.raffle_id.to_le_bytes();
+        let bump = [raffle.bump];
+        let signer_seeds: &[&[&[u8]]] =
+            &[&[b"raffle", seller_key.as_ref(), &raffle_id_bytes, &bump]];
+
+        // 1. Prize to the winner; vault rent back to the seller who paid it.
+        token_interface::transfer_checked(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.prize_vault.to_account_info(),
+                    mint: ctx.accounts.prize_mint.to_account_info(),
+                    to: ctx.accounts.winner_prize_account.to_account_info(),
+                    authority: ctx.accounts.raffle.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            1,
+            0,
+        )?;
+        token_interface::close_account(CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            CloseAccount {
+                account: ctx.accounts.prize_vault.to_account_info(),
+                destination: ctx.accounts.seller.to_account_info(),
+                authority: ctx.accounts.raffle.to_account_info(),
+            },
+            signer_seeds,
+        ))?;
+
+        // 2. Proceeds: everything above the raffle account's rent floor.
+        let raffle_info = ctx.accounts.raffle.to_account_info();
+        let rent = Rent::get()?;
+        let proceeds = raffle_info
+            .lamports()
+            .saturating_sub(rent.minimum_balance(raffle_info.data_len()));
+
+        // 3. Royalties.
+        let royalty = read_royalty(&ctx.accounts.prize_metadata)?;
+        let creator_accounts = ctx.remaining_accounts;
+        let mut royalties_paid: u64 = 0;
+        match &royalty {
+            Some(r) => {
+                require!(
+                    creator_accounts.len() == r.creators.len(),
+                    RaffleError::InvalidCreatorAccounts
+                );
+                let royalty_total = (proceeds as u128)
+                    .checked_mul(r.seller_fee_basis_points.min(10_000) as u128)
+                    .ok_or(RaffleError::MathOverflow)?
+                    / 10_000;
+                for ((address, share), account) in r.creators.iter().zip(creator_accounts) {
+                    require_keys_eq!(*address, account.key(), RaffleError::InvalidCreatorAccounts);
+                    require!(account.is_writable, RaffleError::InvalidCreatorAccounts);
+                    let amount = (royalty_total * *share as u128 / 100) as u64;
+                    // A creator share too small to open an empty account, or a
+                    // non-creditable account (a program, or the raffle itself),
+                    // would fail or distort the settlement; that share goes to
+                    // the seller instead.
+                    let creditable = !account.executable
+                        && account.key() != raffle_info.key()
+                        && (account.lamports() > 0 || amount >= rent.minimum_balance(0));
+                    if amount > 0 && creditable {
+                        move_lamports(&raffle_info, account, amount)?;
+                        royalties_paid += amount;
+                    }
+                }
+            }
+            None => require!(creator_accounts.is_empty(), RaffleError::InvalidCreatorAccounts),
+        }
+
+        // 4. The rest (including rounding dust) to the seller.
+        let seller_amount = proceeds
+            .checked_sub(royalties_paid)
+            .ok_or(RaffleError::MathOverflow)?;
+        move_lamports(&raffle_info, &ctx.accounts.seller.to_account_info(), seller_amount)?;
+
+        let winner = ctx.accounts.winner.key();
+        let raffle = &mut ctx.accounts.raffle;
+        raffle.winner = Some(winner);
+        raffle.status = RaffleStatus::Settled;
+
+        emit!(RaffleSettled {
+            raffle: raffle.key(),
+            winner,
+            winning_ticket,
+            proceeds,
+            royalties: royalties_paid,
+            seller_amount,
+        });
+        Ok(())
     }
 
     /// Issue #4. Permissionless once `end_time` has passed on a raffle that
@@ -364,6 +461,100 @@ fn read_randomness(account: &AccountInfo) -> Result<Randomness> {
         reveal_slot: u64_at(136),
         value: body[144..176].try_into().unwrap(),
     })
+}
+
+/// Royalty info from a Metaplex Token Metadata account.
+struct Royalty {
+    seller_fee_basis_points: u16,
+    /// (creator address, share in percent)
+    creators: Vec<(Pubkey, u8)>,
+}
+
+/// Reads `seller_fee_basis_points` and `creators` from the prize's Metaplex
+/// metadata. Returns `None` if the mint has no metadata account. The account's
+/// address is already pinned to the metadata PDA by the accounts constraint,
+/// and only the Metaplex program can create an account there.
+///
+/// Borsh layout: key u8, update_authority 32, mint 32, name String,
+/// symbol String, uri String, seller_fee_basis_points u16,
+/// creators Option<Vec<{ address 32, verified bool, share u8 }>>, ...
+fn read_royalty(metadata: &AccountInfo) -> Result<Option<Royalty>> {
+    if metadata.data_is_empty() || *metadata.owner != TOKEN_METADATA_PROGRAM_ID {
+        return Ok(None);
+    }
+    let data = metadata.try_borrow_data()?;
+    let mut r = ByteReader { data: &data, pos: 1 + 32 + 32 };
+    for _ in 0..3 {
+        let len = r.u32()? as usize;
+        r.skip(len)?;
+    }
+    let seller_fee_basis_points = r.u16()?;
+    let mut creators = Vec::new();
+    if r.u8()? == 1 {
+        let count = r.u32()? as usize;
+        require!(count <= 5, RaffleError::InvalidCreatorAccounts); // Metaplex max
+        for _ in 0..count {
+            let address = Pubkey::try_from(r.take(32)?).unwrap();
+            let _verified = r.u8()?;
+            let share = r.u8()?;
+            creators.push((address, share));
+        }
+    }
+    Ok(Some(Royalty { seller_fee_basis_points, creators }))
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or(RaffleError::MathOverflow)?;
+        require!(end <= self.data.len(), RaffleError::InvalidMetadata);
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn skip(&mut self, n: usize) -> Result<()> {
+        self.take(n).map(|_| ())
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+}
+
+/// Moves lamports out of a program-owned account (the raffle).
+fn move_lamports(from: &AccountInfo, to: &AccountInfo, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    **from.try_borrow_mut_lamports()? = from
+        .lamports()
+        .checked_sub(amount)
+        .ok_or(RaffleError::MathOverflow)?;
+    **to.try_borrow_mut_lamports()? = to
+        .lamports()
+        .checked_add(amount)
+        .ok_or(RaffleError::MathOverflow)?;
+    Ok(())
+}
+
+#[event]
+pub struct RaffleSettled {
+    pub raffle: Pubkey,
+    pub winner: Pubkey,
+    pub winning_ticket: u32,
+    /// Total ticket money paid out.
+    pub proceeds: u64,
+    pub royalties: u64,
+    pub seller_amount: u64,
 }
 
 #[event]
@@ -532,7 +723,7 @@ pub struct SettleRaffle<'info> {
     )]
     pub winner_prize_account: InterfaceAccount<'info, TokenAccount>,
     /// CHECK: Metaplex metadata PDA for `prize_mint`. May not exist (then no
-    /// royalty is paid); parsed in the handler (issue #3).
+    /// royalty is paid); parsed by `read_royalty`.
     #[account(
         seeds = [b"metadata", token_metadata_program.key().as_ref(), prize_mint.key().as_ref()],
         seeds::program = token_metadata_program.key(),
@@ -748,6 +939,8 @@ pub enum RaffleError {
     InvalidCreatorAccounts,
     #[msg("Prize was already returned")]
     PrizeAlreadyReturned,
+    #[msg("Could not parse the NFT metadata")]
+    InvalidMetadata,
     #[msg("Not implemented yet")]
     NotImplemented,
 }
