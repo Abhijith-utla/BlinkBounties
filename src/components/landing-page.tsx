@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useEffect } from "react";
+import { useMounted } from "@/lib/use-mounted";
 import { useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 
@@ -139,11 +139,7 @@ export function LandingPage() {
   const { setVisible } = useWalletModal();
   const [winnerListing, setWinnerListing] = useState<Listing | null>(null);
   const [activeCategory, setActiveCategory] = useState("All");
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useMounted();
 
   function handleCardClick(listing: Listing) {
     if (listing.status === "closed") {

@@ -3,15 +3,11 @@
 import Link from "next/link";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
-import { useEffect, useState } from "react";
+import { useMounted } from "@/lib/use-mounted";
 
 export function Nav() {
   const { connected, publicKey } = useWallet();
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useMounted();
 
   return (
     <nav className="sticky top-0 z-40 border-b border-[color:var(--surface-border)] bg-[color:var(--surface)]/95 backdrop-blur">
