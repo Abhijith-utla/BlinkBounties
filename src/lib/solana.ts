@@ -14,23 +14,51 @@ import { BLINK_BOUNTIES_IDL } from "@/lib/idl/blink_bounties";
 
 const DEFAULT_PROGRAM_ID = "3MAR3HqMntaDfPE1Vmf1XGBeCEv2dykXUCjwsMB8gF1S";
 
+// Treat empty strings (e.g. `FOO=` in .env files) as unset.
+const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
+const optionalUrl = z.preprocess(emptyToUndefined, z.string().url().optional());
+
 const envSchema = z.object({
-  NEXT_PUBLIC_SOLANA_RPC_URL: z.string().url().optional(),
-  NEXT_PUBLIC_PROGRAM_ID: z.string().optional(),
-  NEXT_PUBLIC_APP_URL: z.string().url().optional(),
+  NEXT_PUBLIC_SOLANA_RPC_URL: optionalUrl,
+  SOLANA_RPC_URL: optionalUrl,
+  NEXT_PUBLIC_PROGRAM_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  NEXT_PUBLIC_APP_URL: optionalUrl,
 });
 
 const env = envSchema.parse({
   NEXT_PUBLIC_SOLANA_RPC_URL: process.env.NEXT_PUBLIC_SOLANA_RPC_URL,
+  SOLANA_RPC_URL: process.env.SOLANA_RPC_URL,
   NEXT_PUBLIC_PROGRAM_ID: process.env.NEXT_PUBLIC_PROGRAM_ID,
   NEXT_PUBLIC_APP_URL: process.env.NEXT_PUBLIC_APP_URL,
 });
 
+// Browser RPC endpoint. Anything NEXT_PUBLIC_* is shipped to the client, so never put a paid key here.
 export const SOLANA_RPC_URL = env.NEXT_PUBLIC_SOLANA_RPC_URL ?? clusterApiUrl("devnet");
+// Server-only RPC endpoint (Blink API route, server components). SOLANA_RPC_URL is not inlined into
+// client bundles by Next.js, so it is undefined in the browser and the public endpoint is used there.
+const SERVER_RPC_URL = env.SOLANA_RPC_URL ?? SOLANA_RPC_URL;
 export const PROGRAM_ID = new PublicKey(env.NEXT_PUBLIC_PROGRAM_ID ?? DEFAULT_PROGRAM_ID);
-export const APP_URL = env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
 
-export const connection = new Connection(SOLANA_RPC_URL, "confirmed");
+function resolveAppUrl(): string {
+  const raw = env.NEXT_PUBLIC_APP_URL;
+  // VERCEL_ENV === "production" only on Vercel production deployments, so local `next build` still works.
+  if (process.env.VERCEL_ENV === "production") {
+    if (!raw || /YOUR-VERCEL-DOMAIN|example\.com|localhost|127\.0\.0\.1/i.test(raw) || !raw.startsWith("https://")) {
+      throw new Error(
+        `NEXT_PUBLIC_APP_URL must be set to the real public https URL in production (got ${raw ?? "nothing"}). ` +
+          "Blink/action URLs would be broken otherwise. Set it in the Vercel project env vars.",
+      );
+    }
+  }
+  return (raw ?? "http://localhost:3000").replace(/\/+$/, "");
+}
+
+export const APP_URL = resolveAppUrl();
+
+export const connection = new Connection(
+  typeof window === "undefined" ? SERVER_RPC_URL : SOLANA_RPC_URL,
+  "confirmed",
+);
 
 const coder = new BorshCoder(BLINK_BOUNTIES_IDL as Idl);
 

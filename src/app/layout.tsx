@@ -35,6 +35,12 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className={`${spaceGrotesk.variable} ${plexMono.variable} ${playfairDisplay.variable} antialiased`}>
+        <div
+          role="status"
+          className="border-b border-[color:var(--olive-200)] bg-[color:var(--olive-100)] px-4 py-1.5 text-center text-xs font-semibold text-[color:var(--olive-700)]"
+        >
+          Devnet only &mdash; no real money. Tokens on this site have no monetary value.
+        </div>
         <AppProviders>{children}</AppProviders>
       </body>
     </html>
