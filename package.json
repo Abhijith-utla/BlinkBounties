@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test:svm": "ts-mocha -p ./tests/tsconfig.json -t 60000 'tests/**/*.litesvm.ts'",
     "typecheck:tests": "tsc -p tests/tsconfig.json --noEmit",
-    "devnet:draw": "ts-node -P tests/tsconfig.json scripts/devnet-draw.ts"
+    "devnet:draw": "ts-node -P tests/tsconfig.json scripts/devnet-draw.ts",
+    "idl:sync": "node scripts/sync-idl.mjs"
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",
