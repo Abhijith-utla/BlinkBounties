@@ -2,18 +2,21 @@
 anchor_version = "0.32.1"
 
 [features]
-seeds = false
+resolution = true
 skip-lint = false
 
 [programs.devnet]
-blink_bounties = "3MAR3HqMntaDfPE1Vmf1XGBeCEv2dykXUCjwsMB8gF1S"
+blink_bounties = "E7brtrXuqX5NXtxDNnz5DKdia3vStVWhkks7XdDh4FjM"
+
+[programs.localnet]
+blink_bounties = "E7brtrXuqX5NXtxDNnz5DKdia3vStVWhkks7XdDh4FjM"
 
 [registry]
 url = "https://api.apr.dev"
 
 [provider]
-cluster = "Localnet"
+cluster = "localnet"
 wallet = "~/.config/solana/id.json"
 
 [scripts]
-test = "echo \"Add Anchor tests under tests/ then run with anchor test\""
+test = "npx ts-mocha -p ./tests/tsconfig.json -t 1000000 'tests/**/*.ts'"
